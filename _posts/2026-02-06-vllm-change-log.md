@@ -7,13 +7,15 @@ date: 2026-02-06
 
 The current demand for LLM inference has far outpaced the supply of hardware to serve it. GPU manufacturing timelines are measured in quarters whereas model deployment timelines are measured in days. The default industry response had been buy more GPUs, wait for the next chip which is expensive and slow. But there is a less examined question: how much performance is left on the table in the software stack running on the GPUs we already have?
 
-In this post, we present evidence that the answer is "roughly 2×." By benchmarking every minor release of [vLLM](https://github.com/vllm-project/vllm), a widely adopted open-source LLM inference engine, from v0.1.0 through v0.11.0 on the same model, same dataset, same single A100 GPU, we find that throughput nearly doubled purely through software evolution. We trace these gains to specific engineering decisions documented in vLLM's changelogs: memory management via PagedAttention, CUDA graph capture, `torch.compile` integration, and scheduler redesigns. We also document a 9% performance *regression* between v0.4.0 and v0.6.0, and use the changelogs to explain why it happened and how it was resolved.
+The current demand of LLM inference has far outpaced the supply of hardware to serve it. Frontier labs have already locked in GPU supply for the next few years. So the question now arises: how much performance can we still extract by optimizing our software stack for the current set of GPUs that we already have?
+
+In this post, we show that it is "roughly 2×." We benchmark every minor release of [vLLM](https://github.com/vllm-project/vllm), a widely adopted open-source LLM inference engine, from v0.1.0 through v0.11.0 on the same model, same dataset, same single A100 GPU, and find that throughput nearly doubled. We then map these gains to specific engineering decisions documented in vLLM's changelogs such as memory management via PagedAttention, CUDA graph capture, `torch.compile` integration, and scheduler redesigns. We also see a 9% performance *regression* between v0.4.0 and v0.6.0, and look into the changelogs to explain why it happened and how it was resolved.
 
 ## Investigating Software-Level Gains
 
 The first version of vLLM [(Kwon et al., 2023)](https://doi.org/10.1145/3600006.3613165), an LLM inference engine, was released in June 2023 with the promise of being a unified solution for efficient model deployment. In the two years since, vLLM has evolved rapidly, not just in its support for a wide range of model architectures, but also through significant kernel-level improvements, optimization techniques, and broader system enhancements.
 
-Inspired by previous work on tracing the evolution of complex software systems, such as the study of Linux evolution across generations [(Ren et al., 2019)](https://doi.org/10.1145/3341301.3359640), we set out to examine how vLLM itself has changed and matured during this period.
+Inspired by previous work on tracing the evolution of Linux across generations [(Ren et al., 2019)](https://doi.org/10.1145/3341301.3359640), we set out to examine how vLLM itself has changed during this period.
 
 ### Experimental Setup
 
@@ -23,7 +25,7 @@ The vLLM framework has not yet issued a major release, so we focused our study o
 
 ### Results
 
-Even with the same GPU, model, and dataset held constant across all versions, we observe substantial improvements in every major vLLM metric we tracked. Average latency per token dropped from 0.29s in v0.2.0 to 0.13s, and average latency per output token fell from 1.56s to 0.78s—nearly a 2× speedup. Throughput showed a similar leap, rising from 6.82 req/s in v0.2.0 to 13.58 req/s as shown in the figures below. These gains highlight an important point: despite no increase in GPU memory, vLLM achieved almost 2× better inference performance purely through software evolution.
+Even with the same GPU, model, and dataset held constant across all versions, we observe substantial improvements in every major vLLM metric we tracked. Average latency per token dropped from 0.29s in v0.2.0 to 0.13s, and average latency per output token fell from 1.56s to 0.78s—nearly a 2× speedup. Throughput showed a similar increase, rising from 6.82 req/s in v0.2.0 to 13.58 req/s as shown in the figures below. Despite no increase in GPU memory, vLLM achieved almost 2× better inference performance purely through improvements in their software stack.
 
 <div class="figure-stack">
   <figure>
@@ -43,17 +45,17 @@ Even with the same GPU, model, and dataset held constant across all versions, we
 
 ## What is vLLM doing to achieve this?
 
-To investigate, we manually conducted a changelog study across various minor version releases of vLLM. Our analysis revealed that vLLM's 2× performance improvement stems mostly from algorithmic changes in memory management, scheduling, and kernel design. However, the path to realizing these gains was non-linear: performance actually regressed from v0.4.0 through v0.6.x before recovering in v0.7.0. This was an interesting observation for us.
+To investigate, we manually conducted a changelog study across various minor version releases of vLLM. Our analysis revealed that vLLM's performance improvement stems mostly from algorithmic changes in memory management, scheduling, and kernel design. However, the path to realizing these gains was not straightforward: performance actually regressed from v0.4.0 through v0.6.x before recovering in v0.7.0. This was an interesting observation for us.
 
-### Why Performance Regressed
+### Why did Performance Regress
 
-Between v0.4.0 and v0.6.0, throughput dropped from 10.71 req/s to 9.78 req/s, a roughly 9% regression despite continuous development effort. A close reading of the changelogs for v0.5.0 and v0.6.0 points to several contributing factors.
+Between v0.4.0 and v0.6.0, throughput dropped from 10.71 req/s to 9.78 req/s. A close reading of the changelogs for v0.5.0 and v0.6.0 points to several contributing factors.
 
-**CUDA graph memory pressure**: CUDA graphs were introduced in v0.5.0, and a dedicated PR ([#5074](https://github.com/vllm-project/vllm/pull/5074)) added output buffers for graph capture to reduce their memory footprint—an acknowledgment that the footprint was already a concern. On our 40 GB A100, the pre-allocated graph buffers compete directly with KV cache memory. Fewer available KV cache blocks means a smaller effective batch size, which lowers throughput. Because CUDA graphs require fixed tensor shapes, the engine must also pad variable-length batches, adding further overhead for workloads with heterogeneous sequence lengths like ShareGPT.
+**CUDA graph memory pressure**: CUDA graphs were introduced in v0.5.0, and a dedicate PR ([#5074](https://github.com/vllm-project/vllm/pull/5074)) added output buffers for graph capture to reduce their memory footprint. On our 40 GB A100, the pre-allocated graph buffers were competing directly with KV cache memory. Fewer available KV cache blocks means a smaller effective batch size, which lowers throughput. Because CUDA graphs require fixed tensor shapes, the engine needs to pad variable-length batches, which added further overhead when working with unequal sequence lengths like ShareGPT.
 
-**Abstraction tax from new feature scaffolding**: v0.5.0 laid the groundwork for speculative decoding ([#5400](https://github.com/vllm-project/vllm/pull/5400), [#5252](https://github.com/vllm-project/vllm/pull/5252)), automatic prefix caching ([#5324](https://github.com/vllm-project/vllm/pull/5324)), multi-modal vision support ([#4197](https://github.com/vllm-project/vllm/pull/4197), [#5237](https://github.com/vllm-project/vllm/pull/5237)), and a new `CustomOp` interface for hardware portability ([#5255](https://github.com/vllm-project/vllm/pull/5255)). A new `BlockManagerV2` ([#3834](https://github.com/vllm-project/vllm/pull/3834)) was also introduced to support CPU/GPU swapping for speculative decoding. Even when these features are not explicitly enabled, they add indirection in the scheduler and model-runner hot paths, extra dispatch layers, conditional branches, and abstraction boundaries that the runtime must traverse on every forward pass.
+**Abstraction overheads from new feature scaffolding**: v0.5.0 also introduced speculative decoding ([#5400](https://github.com/vllm-project/vllm/pull/5400), [#5252](https://github.com/vllm-project/vllm/pull/5252)), automatic prefix caching ([#5324](https://github.com/vllm-project/vllm/pull/5324)), multi-modal vision support ([#4197](https://github.com/vllm-project/vllm/pull/4197), [#5237](https://github.com/vllm-project/vllm/pull/5237)), and a new `CustomOp` interface for hardware portability ([#5255](https://github.com/vllm-project/vllm/pull/5255)). A new `BlockManagerV2` ([#3834](https://github.com/vllm-project/vllm/pull/3834)) was also introduced to support CPU/GPU swapping for speculative decoding. Even when these features are not enabled, they might add indirection in the scheduler and model-runner hot paths, extra dispatch layers, conditional branches, and abstraction boundaries that the runtime must traverse on every forward pass.
 
-**Partially landed `torch.compile` integration**: By v0.6.0, the codebase had begun integrating `torch.compile`, but the integration was incomplete. A PR in that release explicitly targeted "Dynamo guard evaluation overhead" ([#7898](https://github.com/vllm-project/vllm/pull/7898)), confirming that the compilation infrastructure was imposing cost without yet delivering its intended kernel-fusion benefits. Users were, in effect, paying the price of the new compiler pipeline with none of the payoff.
+**Incomplete `torch.compile` integration**: By v0.6.0, the codebase had begun integrating `torch.compile`, but the integration was incomplete. A PR in that release targeted "Dynamo guard evaluation overhead" ([#7898](https://github.com/vllm-project/vllm/pull/7898)), which shows that the integreation had an overhead cost but the kernel-fusion benefits did not trickle through.
 
 **Workload mismatch**: It is also worth noting that many of the optimizations in v0.5.0–v0.6.0 such as multi-step scheduling, asynchronous output processing, chunked prefill with prefix caching—target high-concurrency, large-scale serving scenarios. Our benchmark of ~1,000 ShareGPT prompts on a single GPU may not be a good proxy where these optimizations break even, let alone provide gains.
 
@@ -63,11 +65,11 @@ Between v0.4.0 and v0.6.0, throughput dropped from 10.71 req/s to 9.78 req/s, a 
 
 By v0.7.0, the infrastructure investments made in v0.5.0–v0.6.0 began to pay off. Throughput jumped from 9.78 req/s to 12.30 req/s, a 26% improvement over v0.6.0 and surpassing the previous high of 10.71 req/s set by v0.4.0.
 
-**`torch.compile` fully landed.** The partial integration that had imposed Dynamo guard overhead in v0.6.0 was completed in v0.7.0, enabling end-to-end kernel fusion across the forward pass. Where v0.6.0 paid the cost of the compiler pipeline without the benefit, v0.7.0 delivered the intended payoff: fused GPU kernels with reduced launch overhead and optimized memory access patterns. The net effect more than compensated for the abstraction layers introduced in the preceding releases.
+**Complete integration for `torch.compile`**: The partial integration that had imposed Dynamo guard overhead in v0.6.0 was completed in v0.7.0, enabling end-to-end kernel fusion across the forward pass.
 
-**Feature scaffolding matured into optimized code paths.** The speculative decoding, prefix caching, and multi-modal abstractions introduced in v0.5.0 had been rough-edged—functional but not yet tuned for the hot path. Over the v0.6.x cycle, these subsystems were hardened: the asynchronous output processor ([#7049](https://github.com/vllm-project/vllm/pull/7049)) that had shipped in v0.6.0, and FlashInfer was adopted for FP8 KV cache operations ([#7798](https://github.com/vllm-project/vllm/pull/7798)). By v0.7.0, these optimizations had stabilized enough to benefit even our single-GPU, text-only benchmark.
+**Feature scaffolding got robust**: The speculative decoding, prefix caching, and multi-modal abstractions introduced in v0.5.0 had been rough-edged—functional but not yet tuned for the hot path. Over the v0.6.x cycle, these subsystems were hardened: the asynchronous output processor ([#7049](https://github.com/vllm-project/vllm/pull/7049)) that had shipped in v0.6.0, and FlashInfer was adopted for FP8 KV cache operations ([#7798](https://github.com/vllm-project/vllm/pull/7798)). By v0.7.0, these optimizations had stabilized enough to benefit even our single-GPU, text-only benchmark.
 
-**CUDA graph overhead was amortized.** The memory pressure from graph capture buffers, which had constrained effective batch size in v0.5.0, was mitigated by continued work on memory efficiency—including extended CUDA graph sizing for newer GPUs ([#7894](https://github.com/vllm-project/vllm/pull/7894)) and better buffer management. The fixed cost of graph capture was now spread across a more efficient execution pipeline.
+**CUDA graph overhead was amortized**: The memory pressure from graph capture buffers, which had constrained effective batch size in v0.5.0, was mitigated by continued work on memory efficiency—including extended CUDA graph sizing for newer GPUs ([#7894](https://github.com/vllm-project/vllm/pull/7894)) and better buffer management. The fixed cost of graph capture was now spread across a more efficient execution pipeline.
 
 From v0.7.0 onward, performance plateaued in the 13.3–13.8 req/s range through v0.11.0. This stability suggests that the major architectural bets which were PagedAttention, CUDA graphs, `torch.compile`, and the refactored scheduler had reached a mature equilibrium, with subsequent releases delivering incremental refinements now.
 
@@ -77,9 +79,11 @@ From v0.7.0 onward, performance plateaued in the 13.3–13.8 req/s range through
 
 Our analysis uses a 7B parameter model from 2023 on a single A100 GPU, which may not represent modern production deployments. Larger models (70B+) might already incorporate optimizations that reduce the relative impact of framework improvements. Multi-GPU setups introduce distributed communication overheads that could dominate performance. Different hardware architectures (H100, TPUs) have distinct optimization profiles that may not benefit equally from these software improvements.
 
-### Optimization Specificity
+Our work used a 7B model from 2023 that ran on a single A100 GPU. This might not represent modern production deployments. Larger models might behave differently and multi-GPU setups introduce other overheads such as distributed communication. We also did not look into other hardware architectures (H200s, TPUs) that might result in different results.
 
-Our changelog analysis reveals concerning patterns about generalizability. Many optimizations are hardware-specific (CUDA graphs for H200, x86-specific paths), limiting portability. Others are model-specific (MoE kernels, encoder-decoder improvements), raising questions about whether these gains transfer to different architectures. This specificity suggests that achieving consistent improvements across diverse deployments requires significant engineering effort.
+### Hardware Specific Optimizations
+
+Our changelog analysis revealed that many optimizations are hardware-specific (CUDA graphs for H200, x86-specific paths), limiting portability. Others are model-specific (MoE kernels, encoder-decoder improvements). This specificity suggests that achieving consistent improvements across diverse deployments requires significant engineering effort.
 
 ## Conclusion
 
